@@ -1,0 +1,291 @@
+﻿<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Оливер</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #0b0e14; overflow: hidden;
+    display: flex; justify-content: center; align-items: center;
+    font-family: system-ui, -apple-system, sans-serif; color: #e2e8f0;
+  }
+  canvas { display: block; }
+  #pttBtn {
+    position: absolute; top: 20px; left: 20px; z-index: 10;
+    display: flex; align-items: center; gap: 10px;
+    padding: 12px 20px; border-radius: 14px;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    background: rgba(15, 23, 42, 0.85); color: #e2e8f0;
+    font-size: 16px; font-weight: 500; cursor: pointer;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
+    transition: all 0.2s ease;
+  }
+  #pttBtn:hover { background: rgba(30, 41, 59, 0.95); }
+  #pttBtn.listening {
+    border-color: #4ade80; color: #4ade80;
+    box-shadow: 0 0 22px rgba(74, 222, 128, 0.35);
+  }
+  #pttBtn.busy {
+    border-color: #f87171; color: #fca5a5;
+  }
+  #subtitles {
+    position: absolute; bottom: 64px; left: 50%; transform: translateX(-50%);
+    max-width: 82vw; max-height: 32vh; overflow-y: auto;
+    text-align: center; font-size: 23px; line-height: 1.45;
+    color: #f8fafc; background: rgba(15, 23, 42, 0.78);
+    padding: 12px 24px; border-radius: 16px;
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    backdrop-filter: blur(8px);
+    opacity: 0; transition: opacity 0.25s ease;
+    pointer-events: none;
+  }
+  #subtitles.visible { opacity: 1; }
+  #status {
+    position: absolute; bottom: 20px; font-size: 13px; color: #7f8ea3;
+    letter-spacing: 1.2px; text-transform: uppercase; opacity: 0.75;
+  }
+</style>
+</head>
+<body>
+<button id="pttBtn" title="Нажмите, чтобы говорить (или Пробел)">������ Говорить</button>
+<canvas id="face"></canvas>
+<div id="subtitles"></div>
+<div id="status">Ожидание подключения...</div>
+
+<script>
+const canvas = document.getElementById('face');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const subEl = document.getElementById('subtitles');
+const pttBtn = document.getElementById('pttBtn');
+
+let width, height;
+function resize() {
+  width = canvas.width = window.innerWidth;
+  height = canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Web Audio API (бесшовный PCM-поток от GPU TTS + AnalyserNode для губ и челюсти)
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+const analyser = audioCtx.createAnalyser();
+analyser.fftSize = 256;
+analyser.connect(audioCtx.destination);
+const timeData = new Uint8Array(analyser.frequencyBinCount);
+
+let nextStartTime = 0;
+let activeNodes = [];
+let hideSubTimer = null;
+let ws = null;
+
+function stopAudio() {
+  for (const node of activeNodes) {
+    try { node.stop(); node.disconnect(); } catch {}
+  }
+  activeNodes = [];
+  nextStartTime = audioCtx.currentTime;
+  clearSubtitles();
+}
+
+function enqueuePcm(arrayBuffer) {
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  const view = new DataView(arrayBuffer);
+  const sampleRate = view.getUint32(0, true);
+  const samples = new Float32Array(arrayBuffer, 4);
+
+  const audioBuffer = audioCtx.createBuffer(1, samples.length, sampleRate);
+  audioBuffer.copyToChannel(samples, 0);
+
+  const source = audioCtx.createBufferSource();
+  source.buffer = audioBuffer;
+  source.connect(analyser);
+
+  const now = audioCtx.currentTime;
+  if (nextStartTime < now) nextStartTime = now;
+  source.start(nextStartTime);
+  nextStartTime += audioBuffer.duration;
+
+  activeNodes.push(source);
+  source.onended = () => {
+    activeNodes = activeNodes.filter(n => n !== source);
+    if (activeNodes.length === 0) {
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ event: 'playback_done' }));
+      }
+      hideSubTimer = setTimeout(clearSubtitles, 9000);
+    }
+  };
+}
+
+function appendSubtitleToken(tok) {
+  clearTimeout(hideSubTimer);
+  subEl.textContent += tok;
+  subEl.classList.add('visible');
+  subEl.scrollTop = subEl.scrollHeight;
+}
+
+function clearSubtitles() {
+  clearTimeout(hideSubTimer);
+  subEl.textContent = '';
+  subEl.classList.remove('visible');
+}
+
+function triggerPtt() {
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({ cmd: 'ptt' }));
+  }
+}
+
+pttBtn.addEventListener('click', triggerPtt);
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    triggerPtt();
+  }
+});
+
+let agentState = 'idle';
+let emotion = 'neutral';
+let mouthOpen = 0;
+let blinkProgress = 0;
+let nextBlink = performance.now() + 2000;
+let lookX = 0, lookY = 0;
+
+function updateButton(state) {
+  pttBtn.classList.remove('listening', 'busy');
+  if (state === 'listening') {
+    pttBtn.classList.add('listening');
+    pttBtn.textContent = '������ Слушаю...';
+  } else if (state === 'thinking' || state === 'speaking') {
+    pttBtn.classList.add('busy');
+    pttBtn.textContent = '⏹ Прервать';
+  } else {
+    pttBtn.textContent = '������ Говорить';
+  }
+}
+
+function connect() {
+  ws = new WebSocket('ws://localhost:3000');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    statusEl.textContent = 'Оливер готов';
+    updateButton('idle');
+  };
+  ws.onclose = () => {
+    statusEl.textContent = 'Переподключение...';
+    setTimeout(connect, 1000);
+  };
+  ws.onmessage = (e) => {
+    if (e.data instanceof ArrayBuffer) {
+      enqueuePcm(e.data);
+      return;
+    }
+    const data = JSON.parse(e.data);
+    if (data.cmd === 'stop') stopAudio();
+    if (data.token) appendSubtitleToken(data.token);
+    if (data.state) {
+      agentState = data.state;
+      updateButton(agentState);
+      if (agentState === 'listening') clearSubtitles();
+      const labels = {
+        idle: 'Ожидание',
+        listening: 'Слушаю...',
+        thinking: 'Думаю...',
+        speaking: 'Отвечаю'
+      };
+      statusEl.textContent = labels[agentState] || agentState;
+    }
+    if (data.emotion) emotion = data.emotion;
+  };
+}
+connect();
+
+function draw(now) {
+  ctx.fillStyle = '#0b0e14';
+  ctx.fillRect(0, 0, width, height);
+
+  const cx = width / 2;
+  const cy = height / 2 - 20;
+  const scale = Math.min(width, height) / 500;
+
+  let targetMouth = 0;
+  if (activeNodes.length > 0) {
+    analyser.getByteTimeDomainData(timeData);
+    let sum = 0;
+    for (let i = 0; i < timeData.length; i++) {
+      const v = (timeData[i] - 128) / 128;
+      sum += v * v;
+    }
+    targetMouth = Math.min(1, Math.sqrt(sum / timeData.length) * 4.5);
+  }
+  mouthOpen += (targetMouth - mouthOpen) * 0.45;
+
+  if (now > nextBlink) {
+    blinkProgress += 0.18;
+    if (blinkProgress >= Math.PI) {
+      blinkProgress = 0;
+      nextBlink = now + 2500 + Math.random() * 3500;
+    }
+  }
+  const eyeScaleY = Math.max(0.08, Math.cos(blinkProgress));
+
+  if (agentState === 'thinking') {
+    lookX = Math.sin(now / 300) * 18 * scale;
+    lookY = -12 * scale;
+  } else if (agentState === 'listening') {
+    lookX *= 0.85; lookY *= 0.85;
+  } else {
+    lookX = Math.sin(now / 1500) * 6 * scale;
+    lookY = Math.cos(now / 2100) * 4 * scale;
+  }
+
+  const colors = {
+    idle: '#38bdf8',
+    listening: '#4ade80',
+    thinking: '#c084fc',
+    speaking: '#38bdf8'
+  };
+  const mainColor = colors[agentState] || '#38bdf8';
+
+  ctx.save();
+  ctx.shadowColor = mainColor;
+  ctx.shadowBlur = (agentState === 'listening' ? 35 : 20) * scale;
+  ctx.fillStyle = mainColor;
+  ctx.strokeStyle = mainColor;
+
+  const eyeOffsetX = 95 * scale;
+  const eyeY = cy - 35 * scale + lookY;
+  const eyeRadiusX = (agentState === 'listening' ? 34 : 30) * scale;
+  const eyeRadiusY = (agentState === 'listening' ? 42 : 38) * scale * eyeScaleY;
+
+  [-1, 1].forEach(dir => {
+    ctx.beginPath();
+    ctx.ellipse(cx + dir * eyeOffsetX + lookX, eyeY, eyeRadiusX, eyeRadiusY, 0, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  const mouthY = cy + 75 * scale;
+  const mouthW = (55 + mouthOpen * 25) * scale;
+  const mouthH = (8 + mouthOpen * 45) * scale;
+
+  ctx.lineWidth = 8 * scale;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  if (mouthOpen > 0.05) {
+    ctx.roundRect(cx - mouthW / 2, mouthY - mouthH / 2, mouthW, mouthH, 16 * scale);
+    ctx.fill();
+  } else {
+    ctx.arc(cx, mouthY - 10 * scale, 28 * scale, 0.2 * Math.PI, 0.8 * Math.PI);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
